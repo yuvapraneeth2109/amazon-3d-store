@@ -12,9 +12,12 @@
     "vite": "^8.2.0"
   },
   "dependencies": {
+    "oidn-webgpu": "0.7.1",
     "qrcode": "^1.5.4",
     "sharp": "^0.35.3",
-    "three": "^0.185.1",
+    "three": "0.187.0",
+    "three-gpu-pathtracer": "0.0.31",
+    "three-mesh-bvh": "0.10.1",
     "vercel": "^58.9.4"
   }
 }

@@ -135,6 +135,7 @@
       
       .action-buttons {
         display: flex;
+        flex-wrap: wrap;
         gap: 10px;
         margin-top: auto;
       }
@@ -165,6 +166,16 @@
       }
       .btn-ar:hover {
         background-color: #2c2c2e;
+      }
+      .btn-render {
+        flex-basis: 100%;
+        background-color: #ffffff;
+        color: #1d1d1f;
+        box-shadow: inset 0 0 0 1.5px #d2d2d7;
+      }
+      .btn-render:hover {
+        background-color: #f5f5f7;
+        box-shadow: inset 0 0 0 1.5px #86868b;
       }
 
       .modal-overlay {
@@ -270,6 +281,7 @@
         <div class="action-buttons">
           <button class="btn btn-3d">View in 3D</button>
           <button class="btn btn-ar">🕶️ View in VR / AR</button>
+          <button class="btn btn-render">✨ Studio Render</button>
         </div>
       </div>
 
@@ -301,6 +313,7 @@
         <div class="action-buttons">
           <button class="btn btn-3d">View in 3D</button>
           <button class="btn btn-ar">🕶️ View in VR / AR</button>
+          <button class="btn btn-render">✨ Studio Render</button>
         </div>
       </div>
 
@@ -332,6 +345,7 @@
         <div class="action-buttons">
           <button class="btn btn-3d">View in 3D</button>
           <button class="btn btn-ar">🕶️ View in VR / AR</button>
+          <button class="btn btn-render">✨ Studio Render</button>
         </div>
       </div>
 
@@ -363,6 +377,7 @@
         <div class="action-buttons">
           <button class="btn btn-3d">View in 3D</button>
           <button class="btn btn-ar">🕶️ View in VR / AR</button>
+          <button class="btn btn-render">✨ Studio Render</button>
         </div>
       </div>
 
@@ -394,6 +409,7 @@
         <div class="action-buttons">
           <button class="btn btn-3d">View in 3D</button>
           <button class="btn btn-ar">🕶️ View in VR / AR</button>
+          <button class="btn btn-render">✨ Studio Render</button>
         </div>
       </div>
 
@@ -421,6 +437,36 @@
         <div class="action-buttons">
           <button class="btn btn-3d">View in 3D</button>
           <button class="btn btn-ar">🕶️ View in VR / AR</button>
+          <button class="btn btn-render">✨ Studio Render</button>
+        </div>
+      </div>
+
+      <!-- Card 7 -->
+      <div class="card" data-model="/models/model7.glb">
+        <div class="viewer-container">
+          <model-viewer
+            src="/models/model7.glb"
+            loading="lazy"
+            camera-controls
+            touch-action="pan-y"
+            auto-rotate
+            shadow-intensity="0.1"
+            shadow-softness="1"
+            exposure="1.8"
+            max-camera-orbit="auto 85deg auto"
+            min-camera-orbit="auto auto 1.5m"
+            min-field-of-view="35deg"
+            environment-image="/HDR_Avataar_engine.hdr"
+          ></model-viewer>
+          <button class="recline-btn" type="button">🦶 Open Footrest</button>
+        </div>
+        <h2 class="title">Velvet Grey Recliner (Model 7)</h2>
+        <div class="price">$0.00</div>
+        <!-- No color swatches: this model keeps its own baked-in materials -->
+        <div class="action-buttons">
+          <button class="btn btn-3d">View in 3D</button>
+          <button class="btn btn-ar">🕶️ View in VR / AR</button>
+          <button class="btn btn-render">✨ Studio Render</button>
         </div>
       </div>
     </div>
@@ -561,6 +607,8 @@
         const btn3d = card.querySelector('.btn-3d');
         const btnAr = card.querySelector('.btn-ar');
         const reclineBtn = card.querySelector('.recline-btn');
+        const btnRender = card.querySelector('.btn-render');
+        const productName = card.querySelector('.title').textContent.trim();
         const modelUrl = card.getAttribute('data-model');
         let selectedTexture = 'red';
         const reclineState = { isOpen: false, isAnimating: false };
@@ -612,6 +660,15 @@
             reclineBtn.disabled = false;
           });
         }
+
+        // Opens the path-traced Studio Render page with this card's
+        // current colour and footrest state carried over.
+        btnRender.addEventListener('click', () => {
+          const renderParams = new URLSearchParams({ model: modelUrl, name: productName });
+          if (hasColors) renderParams.set('texture', selectedTexture);
+          if (reclineState.isOpen) renderParams.set('pose', 'open');
+          window.location.href = `render.html?${renderParams.toString()}`;
+        });
 
         btn3d.addEventListener('click', () => {
           const textureParam = hasColors ? `&texture=${selectedTexture}` : '';
