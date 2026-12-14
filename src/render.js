@@ -5,6 +5,7 @@
 // Optional camera parameters (written by "Copy link to view"):
 //   &view=hero|front|back|left34|right34|top|left|right|low
 //   &cam=x,y,z&look=x,y,z&lens=40      (metres / millimetres)
+//   &bg=studio|living                  (background set)
 
 import {
   ACESFilmicToneMapping,
@@ -17,6 +18,7 @@ import {
   MathUtils,
   PerspectiveCamera,
   PropertyBinding,
+  RectAreaLight,
   Scene,
   Sphere,
   SRGBColorSpace,
@@ -27,6 +29,7 @@ import {
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { WebGPUPathTracer, OIDNDenoiser } from 'three-gpu-pathtracer/webgpu';
 import { GenerateMeshBVHWorker } from 'three-mesh-bvh/worker';
 import { initUNetFromURL } from 'oidn-webgpu';
@@ -80,6 +83,41 @@ const VIEWS = {
 };
 const DEFAULT_VIEW = 'hero';
 
+// Background sets. "studio" is the seamless backdrop built in code; the
+// others are room models. For a room:
+//   sofaSpot   where the sofa stands, in the room file's own coordinates
+//              (the room is moved so this spot becomes the world origin)
+//   bounds     the space the camera may move in, in the room file's
+//              coordinates, kept clear of the walls and the ceiling
+//   blockedViews  presets that would look out of an open side of the set
+const BACKGROUNDS = {
+  studio: {
+    label: 'Studio',
+    caption: 'Seamless studio backdrop. It turns with the camera, so every angle works.',
+  },
+  living: {
+    label: 'Living room',
+    url: '/backgrounds/living-room.glb',
+    sofaSpot: [-0.49, 0, 0.6], // centre of the carpet
+    bounds: { min: [-3.7, 0.05, -1.6], max: [1.6, 2.3, 4.2] },
+    blockedViews: ['back', 'right'],
+    caption: 'Back and Right side are off here — those sides of the room are open.',
+    // Photo lighting, in sofa coordinates (origin = sofa centre on the floor).
+    // These are invisible to the camera, like softboxes outside the frame.
+    // The room on its own is only lit through the window and open sides.
+    lights: [
+      // Key: large softbox high, front-left of the sofa
+      { position: [-1.7, 2.1, 2.2], target: [0, 0.5, 0], width: 1.8, height: 1.2, intensity: 6 },
+      // Fill: soft light bounced off the ceiling above the sofa
+      { position: [0.2, 2.36, 0.4], target: [0.2, 0, 0.4], width: 2.4, height: 2.0, intensity: 2 },
+    ],
+  },
+};
+// Products that open in a room instead of the studio.
+const PRODUCT_BACKGROUND = {
+  '/models/model7.glb': 'living',
+};
+
 const HEIGHT_LIMITS = [-30, 88]; // degrees
 const LENS_LIMITS = [18, 135]; // mm, full-frame equivalent
 const DEFAULT_LENS = 40;
@@ -111,6 +149,8 @@ const URL_CAMERA = {
 };
 
 const state = {
+  background:
+    params.get('bg') in BACKGROUNDS ? params.get('bg') : PRODUCT_BACKGROUND[MODEL_URL] || 'studio',
   color: HAS_COLORS ? params.get('texture') : null,
   pose: params.get('pose') === 'open' ? 'open' : 'closed',
   quality: 'high',
@@ -146,6 +186,7 @@ const denoiseToggle = $('denoise-toggle');
 const qualityCaption = $('quality-caption');
 const copyCoordsBtn = $('copy-coords-btn');
 const copyLinkBtn = $('copy-link-btn');
+const backgroundCaption = $('background-caption');
 
 // Slider + number pairs for the orbit controls
 const orbitInputs = {
@@ -176,8 +217,13 @@ $('product-title').textContent = PRODUCT_NAME;
 let renderer, pathTracer, denoiser, camera, controls, scene;
 let modelRoot = null;
 let poseController = null;
-let backdropPivot = null;
+let backdropPivot = null; // the studio set
+let activeRoom = null; // { key, root, bounds: Box3 } while a room is shown
+const roomCache = new Map(); // key -> Promise<Object3D>
 let downloadRequested = false;
+
+const gltfLoader = new GLTFLoader();
+gltfLoader.setMeshoptDecoder(MeshoptDecoder); // room files use meshopt compression
 let sceneReady = false;
 
 // Measurements of the placed sofa, used for framing and limits.
@@ -269,7 +315,7 @@ async function init() {
   setOverlay('Loading model…', '', 0);
   const [envMap, gltf] = await Promise.all([
     new HDRLoader().loadAsync(ENV_URL),
-    new GLTFLoader().loadAsync(MODEL_URL, (e) => {
+    gltfLoader.loadAsync(MODEL_URL, (e) => {
       if (e.total) {
         const mb = (n) => (n / 1048576).toFixed(1);
         setOverlay('Loading model…', `${mb(e.loaded)} of ${mb(e.total)} MB`, e.loaded / e.total);
@@ -305,6 +351,17 @@ async function init() {
 
   // Sit the sofa on the floor, centred, and build the studio around it
   placeModelAndBackdrop();
+  if (state.background !== 'studio') {
+    try {
+      await setBackgroundSet(state.background);
+    } catch (err) {
+      console.error(err);
+      setBackgroundSet('studio');
+      backgroundCaption.textContent = 'The room couldn’t load, so the studio backdrop is used instead.';
+    }
+  } else {
+    setBackgroundSet('studio');
+  }
   applyOutputSize();
   applyInitialCamera();
 
@@ -496,6 +553,119 @@ function placeModelAndBackdrop() {
 }
 
 // ---------------------------------------------------------------------------
+// Background sets (studio backdrop or a room)
+// ---------------------------------------------------------------------------
+
+function loadRoom(key) {
+  if (!roomCache.has(key)) {
+    const promise = gltfLoader.loadAsync(BACKGROUNDS[key].url, (e) => {
+      if (e.total) {
+        const mb = (n) => (n / 1048576).toFixed(1);
+        setStatus(`Loading room… ${mb(e.loaded)} of ${mb(e.total)} MB`, e.loaded / e.total);
+      }
+    }).then((gltf) => {
+      const config = BACKGROUNDS[key];
+      const set = new Group();
+      set.name = `Room:${key}`;
+
+      // Move the room so the sofa spot lands on the world origin.
+      const room = gltf.scene;
+      const [x, y, z] = config.sofaSpot;
+      room.position.set(-x, -y, -z);
+      set.add(room);
+
+      for (const spec of config.lights || []) {
+        const light = new RectAreaLight(0xffffff, spec.intensity, spec.width, spec.height);
+        light.position.set(...spec.position);
+        light.lookAt(new Vector3(...spec.target));
+        light.visibleToCameraRays = false; // a softbox outside the frame
+        set.add(light);
+      }
+
+      set.updateMatrixWorld(true);
+      return set;
+    });
+    // A failed download can be retried later.
+    promise.catch(() => roomCache.delete(key));
+    roomCache.set(key, promise);
+  }
+  return roomCache.get(key);
+}
+
+// Swaps the studio backdrop and room models in the scene. The caller
+// re-captures the scene for the path tracer afterwards.
+async function setBackgroundSet(key) {
+  const config = BACKGROUNDS[key];
+  const room = config.url ? await loadRoom(key) : null;
+
+  if (activeRoom) {
+    scene.remove(activeRoom.root);
+    activeRoom = null;
+  }
+  if (room) {
+    scene.remove(backdropPivot);
+    scene.add(room);
+    const [sx, sy, sz] = config.sofaSpot;
+    const { min, max } = config.bounds;
+    activeRoom = {
+      key,
+      root: room,
+      bounds: new Box3(
+        new Vector3(min[0] - sx, min[1] - sy, min[2] - sz),
+        new Vector3(max[0] - sx, max[1] - sy, max[2] - sz)
+      ),
+    };
+  } else if (!backdropPivot.parent) {
+    scene.add(backdropPivot);
+  }
+
+  state.background = key;
+  syncPressed('background-buttons', 'data-background', key);
+  backgroundCaption.textContent = config.caption;
+  updatePresetAvailability();
+}
+
+function isViewBlocked(key) {
+  return !!activeRoom && (BACKGROUNDS[activeRoom.key].blockedViews || []).includes(key);
+}
+
+function updatePresetAvailability() {
+  for (const btn of $('preset-buttons').querySelectorAll('button[data-view]')) {
+    const blocked = isViewBlocked(btn.dataset.view);
+    btn.disabled = !sceneReady || blocked;
+    btn.title = blocked ? 'Not available in this room — that side of the room is open' : '';
+  }
+}
+
+async function changeBackground(key) {
+  if (key === state.background) return;
+  const previous = state.background;
+  syncPressed('background-buttons', 'data-background', key);
+  setStatus(BACKGROUNDS[key].url ? 'Loading room…' : 'Switching background…', 0);
+  try {
+    await setBackgroundSet(key);
+  } catch (err) {
+    console.error(err);
+    syncPressed('background-buttons', 'data-background', previous);
+    setStatus('The room couldn’t load — check your connection and try again', 0);
+    return;
+  }
+
+  // Keep the camera usable in the new set.
+  if (state.view && isViewBlocked(state.view)) {
+    applyView(DEFAULT_VIEW, { autoLens: true });
+  } else if (state.view) {
+    applyView(state.view, { autoLens: true });
+  } else {
+    setCameraPosition(camera.position.clone(), controls.target.clone());
+  }
+
+  setStatus('Preparing the scene…', 0);
+  await pathTracer.setScene(scene, camera);
+  afterCameraMoved();
+}
+
+// ---------------------------------------------------------------------------
 // Camera
 // ---------------------------------------------------------------------------
 
@@ -537,11 +707,31 @@ function currentOrbit() {
 // Keeps the look-at point on or around the sofa.
 function constrainTarget(target) {
   const r = framing.radius;
-  return new Vector3(
+  const result = new Vector3(
     clamp(target.x, -(framing.halfX + r), framing.halfX + r),
     clamp(target.y, 0, framing.height + r * 0.5),
     clamp(target.z, -(framing.halfZ + r), framing.halfZ + r)
   );
+  if (activeRoom) activeRoom.bounds.clampPoint(result, result);
+  return result;
+}
+
+// In a room, slides the camera toward the look-at point until it is inside
+// the room (same angle, shorter distance), so it never ends up behind a
+// wall or above the ceiling. Returns how far along it had to stop (1 = not moved).
+function pullInsideRoom(target, position) {
+  if (!activeRoom) return 1;
+  const { min, max } = activeRoom.bounds;
+  const dir = position.clone().sub(target);
+  let t = 1;
+  for (const axis of ['x', 'y', 'z']) {
+    const d = dir[axis];
+    if (d > 1e-9) t = Math.min(t, (max[axis] - target[axis]) / d);
+    else if (d < -1e-9) t = Math.min(t, (min[axis] - target[axis]) / d);
+  }
+  t = clamp(t, 0.05, 1);
+  position.copy(target).addScaledVector(dir, t);
+  return t;
 }
 
 // Applies slider limits, then lifts the camera if it would end up under the floor.
@@ -566,7 +756,9 @@ function fitDistance() {
 function setCameraOrbit(target, rotate, height, distance) {
   const safeTarget = constrainTarget(target);
   const orbit = constrainOrbit(safeTarget, rotate, height, distance);
-  camera.position.copy(positionFromOrbit(safeTarget, orbit.rotate, orbit.height, orbit.distance));
+  const position = positionFromOrbit(safeTarget, orbit.rotate, orbit.height, orbit.distance);
+  pullInsideRoom(safeTarget, position);
+  camera.position.copy(position);
   controls.target.copy(safeTarget);
 
   movingCameraInCode = true;
@@ -600,13 +792,41 @@ function setLens(lens) {
   }
 }
 
-function applyView(key) {
+// autoLens: in a room the walls can stop the camera before it is far
+// enough back; the lens is then widened so the whole sofa still fits.
+function applyView(key, { autoLens = false } = {}) {
   const view = VIEWS[key];
   if (!view || !framing) return;
+  if (isViewBlocked(key)) key = DEFAULT_VIEW;
   state.view = key;
   syncPressed('preset-buttons', 'data-view', key);
-  const target = new Vector3(0, framing.height * view.lookAt, 0);
-  setCameraOrbit(target, view.rotate, view.height, fitDistance());
+
+  const preset = VIEWS[key];
+  const target = constrainTarget(new Vector3(0, framing.height * preset.lookAt, 0));
+
+  if (autoLens && activeRoom) {
+    // Start from the default lens and widen it only if the room is too small.
+    setFov(fovFromLens(DEFAULT_LENS));
+    const wanted = fitDistance();
+    const orbit = constrainOrbit(target, preset.rotate, preset.height, wanted);
+    const position = positionFromOrbit(target, orbit.rotate, orbit.height, orbit.distance);
+    const reach = pullInsideRoom(target, position) * orbit.distance;
+    if (reach < wanted * 0.999) {
+      const fitFov = 2 * Math.asin(clamp((framing.radius * 0.92) / reach, 0, 1));
+      const vFov = camera.aspect >= 1 ? fitFov : 2 * Math.atan(Math.tan(fitFov / 2) / camera.aspect);
+      const lens = SENSOR_HEIGHT / (2 * Math.tan(vFov / 2));
+      setFov(fovFromLens(clamp(Math.floor(lens), ...LENS_LIMITS)));
+    }
+  }
+
+  setCameraOrbit(target, preset.rotate, preset.height, fitDistance());
+}
+
+function setFov(fov) {
+  camera.fov = fov;
+  camera.updateProjectionMatrix();
+  // Keep the panel's lens value in step (rounded to whole millimetres).
+  state.lens = Math.round(SENSOR_HEIGHT / (2 * Math.tan(MathUtils.degToRad(fov) / 2)));
 }
 
 function setCustomView() {
@@ -620,7 +840,7 @@ function applyInitialCamera() {
     setCustomView();
     setCameraPosition(URL_CAMERA.position, URL_CAMERA.target);
   } else {
-    applyView(URL_CAMERA.view || DEFAULT_VIEW);
+    applyView(URL_CAMERA.view || DEFAULT_VIEW, { autoLens: URL_CAMERA.lens === null });
   }
 }
 
@@ -628,11 +848,14 @@ function applyInitialCamera() {
 function onUserMovedCamera() {
   if (movingCameraInCode) return;
 
-  // Keep the camera above the floor while orbiting.
-  if (camera.position.y < MIN_CAMERA_Y) {
+  // Keep the camera above the floor, and inside the room walls, while orbiting.
+  const outsideRoom = activeRoom && !activeRoom.bounds.containsPoint(camera.position);
+  if (camera.position.y < MIN_CAMERA_Y || outsideRoom) {
     const { rotate, height, distance } = currentOrbit();
     const orbit = constrainOrbit(controls.target, rotate, height, distance);
-    camera.position.copy(positionFromOrbit(controls.target, orbit.rotate, orbit.height, orbit.distance));
+    const position = positionFromOrbit(controls.target, orbit.rotate, orbit.height, orbit.distance);
+    pullInsideRoom(controls.target, position);
+    camera.position.copy(position);
     movingCameraInCode = true;
     controls.update();
     movingCameraInCode = false;
@@ -643,7 +866,7 @@ function onUserMovedCamera() {
 }
 
 function afterCameraMoved() {
-  if (backdropPivot) {
+  if (backdropPivot && backdropPivot.parent) {
     // Turn the backdrop so its wall stays directly behind the sofa.
     const angle = Math.atan2(camera.position.x, camera.position.z);
     const delta = Math.abs(wrapDegrees(MathUtils.radToDeg(angle - backdropPivot.rotation.y)));
@@ -704,6 +927,7 @@ function syncCameraUi() {
 function setCameraUiEnabled(enabled) {
   const elements = [
     ...$('preset-buttons').querySelectorAll('button'),
+    ...$('background-buttons').querySelectorAll('button'),
     ...Object.values(orbitInputs).flatMap(({ range, num }) => [range, num]),
     ...coordInputs.camera,
     ...coordInputs.target,
@@ -711,6 +935,7 @@ function setCameraUiEnabled(enabled) {
     copyLinkBtn,
   ];
   for (const el of elements) el.disabled = !enabled;
+  if (enabled) updatePresetAvailability();
 }
 
 function readNumber(input, fallback) {
@@ -759,7 +984,8 @@ function describeCamera() {
 function currentViewLink() {
   const url = new URL(window.location.href);
   const p = url.searchParams;
-  for (const key of ['view', 'cam', 'look', 'lens']) p.delete(key);
+  for (const key of ['view', 'cam', 'look', 'lens', 'bg']) p.delete(key);
+  p.set('bg', state.background);
   if (state.color) p.set('texture', state.color);
   if (poseController) p.set('pose', state.pose);
   if (state.view) {
@@ -957,8 +1183,18 @@ function buildPanel() {
   // Camera angle presets
   $('preset-buttons').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-view]');
+    if (!btn || btn.disabled || !sceneReady) return;
+    applyView(btn.dataset.view, { autoLens: true });
+  });
+
+  // Background set
+  backgroundCaption.textContent = BACKGROUNDS[state.background].caption;
+  syncPressed('background-buttons', 'data-background', state.background);
+  $('background-buttons').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-background]');
     if (!btn || !sceneReady) return;
-    applyView(btn.dataset.view);
+    const key = btn.dataset.background;
+    queueEdit(() => changeBackground(key));
   });
 
   // Orbit sliders: the slider moves the camera live, the number box on Enter / blur
@@ -1019,10 +1255,8 @@ function buildPanel() {
 
   resetViewBtn.addEventListener('click', () => {
     if (!sceneReady) return;
-    state.lens = DEFAULT_LENS;
-    camera.fov = fovFromLens(DEFAULT_LENS);
-    camera.updateProjectionMatrix();
-    applyView(DEFAULT_VIEW);
+    setFov(fovFromLens(DEFAULT_LENS));
+    applyView(DEFAULT_VIEW, { autoLens: true });
   });
 
   downloadBtn.addEventListener('click', () => {
@@ -1043,6 +1277,7 @@ function saveCanvasAsPng() {
     slug,
     state.color,
     poseController ? state.pose : null,
+    state.background,
     state.view || 'custom',
     `${canvas.width}x${canvas.height}`,
   ];

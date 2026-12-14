@@ -445,8 +445,8 @@
         color: #ffffff;
       }
       .preset-grid button:disabled {
-        opacity: 0.5;
-        cursor: default;
+        opacity: 0.4;
+        cursor: not-allowed;
       }
 
       .slider-row {
@@ -602,6 +602,15 @@
         </section>
 
         <section>
+          <div class="section-label">Background</div>
+          <div class="segmented" id="background-buttons">
+            <button type="button" data-background="studio" aria-pressed="true">Studio</button>
+            <button type="button" data-background="living" aria-pressed="false">Living room</button>
+          </div>
+          <div class="caption" id="background-caption"></div>
+        </section>
+
+        <section>
           <div class="section-label">Camera angle</div>
           <div class="preset-grid" id="preset-buttons">
             <button type="button" data-view="hero" aria-pressed="true">Hero ¾</button>
@@ -666,7 +675,7 @@
             <input type="number" class="num" id="look-z" step="0.01" aria-label="Look at Z" />
           </div>
           <div class="caption">
-            Origin is the centre of the sofa on the floor. +X is to the right, +Y is up, +Z points out of the front of the sofa.
+            Origin is the centre of the sofa on the floor, in both backgrounds. +X is to the right, +Y is up, +Z points out of the front of the sofa.
             Type a value and press Enter.
           </div>
           <div class="coord-actions">
